@@ -1,0 +1,4 @@
+/target/
+/build*/
+/prefix*/
+.DS_Store
