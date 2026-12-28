@@ -10,7 +10,7 @@ use network::{Node, Ready};
 use parking_lot::Mutex;
 use platform::{Signal, Socket};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::{CStr, c_char, c_int},
     io,
     net::SocketAddr,
@@ -23,6 +23,22 @@ use std::{
 use tokio::runtime::{Handle, Runtime};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+const DISCOVERY_DNS: i32 = 1;
+const DISCOVERY_MDNS: i32 = 2;
+const DISCOVERY_DHT: i32 = 4;
+const DISCOVERY_DNS_PASSIVE: i32 = 8;
+const DISCOVERY_MDNS_PASSIVE: i32 = 16;
+const DISCOVERY_DHT_PASSIVE: i32 = 32;
+const DISCOVERY_MASK: i32 = 63;
+
+fn normalize_discovery(bits: i32) -> Result<i32, i32> {
+    if !(0..=DISCOVERY_MASK).contains(&bits) {
+        return Err(libc::EINVAL);
+    }
+    // Active bits include resolution, so drop redundant passive bits for pooling.
+    Ok(bits & !((bits & 7) << 3))
+}
+
 type Key = [u8; 32];
 type Directory = Arc<Mutex<HashMap<(Key, Vec<u8>), Weak<Service>>>>;
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -30,7 +46,7 @@ struct Profile {
     id: Key,
     discovery: i32,
     mode: i32,
-    relay: Option<RelayUrl>,
+    relays: BTreeSet<RelayUrl>,
 }
 struct Registry {
     runtime: Runtime,
@@ -127,7 +143,7 @@ struct Port {
     alpn: Vec<u8>,
     remote: Option<Key>,
     direct: Option<SocketAddr>,
-    relay: Option<RelayUrl>,
+    relays: BTreeSet<RelayUrl>,
     active: AtomicBool,
 }
 impl Port {
@@ -170,18 +186,32 @@ unsafe fn string<'a>(s: *const c_char) -> Result<&'a str, i32> {
         .to_str()
         .map_err(|_| libc::EINVAL)
 }
-fn url(s: &str) -> Result<Option<RelayUrl>, i32> {
+fn single_url(s: &str) -> Result<RelayUrl, i32> {
+    if s.is_empty() || !s.contains("://") || s.chars().any(char::is_whitespace) {
+        return Err(libc::EINVAL);
+    }
+    let parsed: RelayUrl = s.parse().map_err(|_| libc::EINVAL)?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(libc::EINVAL);
+    }
+    let trimmed = parsed.as_str().trim_end_matches('/');
+    trimmed.parse().map_err(|_| libc::EINVAL)
+}
+fn relay_urls(s: &str) -> Result<BTreeSet<RelayUrl>, i32> {
     if s.is_empty() {
-        return Ok(None);
+        return Ok(BTreeSet::new());
     }
-    if !s.contains("://") || s.chars().any(char::is_whitespace) {
-        return Err(libc::EINVAL);
+    let mut urls = BTreeSet::new();
+    for entry in s.split(',') {
+        urls.insert(single_url(entry.trim())?);
     }
-    let u: RelayUrl = s.parse().map_err(|_| libc::EINVAL)?;
-    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return Err(libc::EINVAL);
-    }
-    Ok(Some(u))
+    Ok(urls)
+}
+fn format_relay_urls(urls: &BTreeSet<RelayUrl>) -> String {
+    urls.iter()
+        .map(|u| u.as_str().trim_end_matches('/'))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 fn address(s: &str) -> Result<Option<SocketAddr>, i32> {
     if s.is_empty() {
@@ -195,19 +225,25 @@ fn address(s: &str) -> Result<Option<SocketAddr>, i32> {
 }
 fn open(reg: &Registry, c: &Config, remote: Option<Key>, service: &str) -> Result<Box<Port>, i32> {
     let secret = SecretKey::from_bytes(&c.secret);
+    let discovery = normalize_discovery(c.discovery)?;
+    let custom_relays = if c.mode == 2 {
+        let urls = relay_urls(unsafe { string(c.url) }?)?;
+        if urls.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        urls
+    } else {
+        BTreeSet::new()
+    };
     let profile = Profile {
         id: *secret.public().as_bytes(),
-        discovery: c.discovery,
+        discovery,
         mode: c.mode,
-        relay: if c.mode == 2 {
-            Some(url(unsafe { string(c.url) }?)?.ok_or(libc::EINVAL)?)
-        } else {
-            None
-        },
+        relays: custom_relays,
     };
     let alpn = format!("zmtp/3/{service}").into_bytes();
     let direct = address(unsafe { string(c.addr) }?)?;
-    let relay = url(unsafe { string(c.relay) }?)?;
+    let relays = relay_urls(unsafe { string(c.relay) }?)?;
     let (reader, signal) = platform::signals().map_err(errno)?;
     let service = Arc::new(Service {
         pending: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING)),
@@ -270,7 +306,7 @@ fn open(reg: &Registry, c: &Config, remote: Option<Key>, service: &str) -> Resul
         alpn,
         remote,
         direct,
-        relay,
+        relays,
         active: AtomicBool::new(true),
     }))
 }
@@ -417,12 +453,16 @@ unsafe extern "C" fn zmi_valid_text(s: *const c_char, kind: i32) -> i32 {
         Ok(0)
     })
 }
-// Use the same canonical URL for option readback and node pooling.
+// Use the same canonical URL list for option readback and node pooling.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn zmi_url(s: *const c_char, out: *mut u8, capacity: usize) -> i32 {
     guard(|| {
-        let parsed = url(unsafe { string(s) }?)?.ok_or(libc::EINVAL)?;
-        let bytes = parsed.as_str().trim_end_matches('/').as_bytes();
+        let parsed = relay_urls(unsafe { string(s) }?)?;
+        if parsed.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        let formatted = format_relay_urls(&parsed);
+        let bytes = formatted.as_bytes();
         let len = i32::try_from(bytes.len()).map_err(|_| libc::EINVAL)?;
         if !out.is_null() && bytes.len() <= capacity {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
@@ -560,5 +600,119 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn relay_url_lists_canonicalize_deduplicate_and_reject_invalid() {
+        let empty = relay_urls("").unwrap();
+        assert!(empty.is_empty());
+
+        let parsed = relay_urls(
+            "https://IROH02.matterfi.net///, https://iroh01.matterfi.net/, https://iroh01.matterfi.net",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            format_relay_urls(&parsed),
+            "https://iroh01.matterfi.net,https://iroh02.matterfi.net"
+        );
+
+        let mut buf = [0u8; 128];
+        let len = unsafe {
+            zmi_url(
+                c"https://b.example.com/, https://a.example.com".as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(len > 0);
+        assert_eq!(
+            std::str::from_utf8(&buf[..len as usize]).unwrap(),
+            "https://a.example.com,https://b.example.com"
+        );
+
+        for invalid in [
+            ",",
+            "   ",
+            "https://a.example.com,",
+            ",https://a.example.com",
+            "https://a.example.com,,https://b.example.com",
+            "https://a.example.com,file:///tmp",
+            "https://bad host.example.com",
+            "https://a.example.com,not-a-url",
+        ] {
+            assert_eq!(relay_urls(invalid), Err(libc::EINVAL), "input: {invalid}");
+        }
+        assert_eq!(
+            unsafe { zmi_url(c"".as_ptr(), std::ptr::null_mut(), 0) },
+            -libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn discovery_normalizes_and_pools_active_passive_and_multi_relay() {
+        assert_eq!(normalize_discovery(0), Ok(0));
+        assert_eq!(normalize_discovery(7), Ok(7));
+        assert_eq!(
+            normalize_discovery(DISCOVERY_DNS_PASSIVE | DISCOVERY_MDNS_PASSIVE | DISCOVERY_DHT_PASSIVE),
+            Ok(56)
+        );
+        assert_eq!(
+            normalize_discovery(DISCOVERY_DNS | DISCOVERY_DNS_PASSIVE),
+            Ok(DISCOVERY_DNS)
+        );
+        assert_eq!(normalize_discovery(63), Ok(7));
+        assert_eq!(normalize_discovery(-1), Err(libc::EINVAL));
+        assert_eq!(normalize_discovery(64), Err(libc::EINVAL));
+
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(zmi_new(&mut ptr), 0);
+        let registry = unsafe { Box::from_raw(ptr) };
+
+        let first = Config {
+            secret: [55; 32],
+            discovery: DISCOVERY_DNS | DISCOVERY_MDNS_PASSIVE,
+            mode: 2,
+            handover: 0,
+            timeout: 5000,
+            window: 0,
+            url: c"https://iroh02.example.com/, https://iroh01.example.com".as_ptr(),
+            addr: c"".as_ptr(),
+            relay: c"https://peer02.example.com,https://peer01.example.com".as_ptr(),
+        };
+        let second = Config {
+            secret: [55; 32],
+            discovery: DISCOVERY_DNS | DISCOVERY_DNS_PASSIVE | DISCOVERY_MDNS_PASSIVE,
+            mode: 2,
+            handover: 0,
+            timeout: 5000,
+            window: 0,
+            url: c"https://iroh01.example.com,https://iroh02.example.com".as_ptr(),
+            addr: c"".as_ptr(),
+            relay: c"".as_ptr(),
+        };
+        let a = open(&registry, &first, Some([56; 32]), "svc-a").unwrap();
+        let b = open(&registry, &second, Some([56; 32]), "svc-b").unwrap();
+        assert!(Arc::ptr_eq(&a.node, &b.node));
+        assert_eq!(a.node.profile.relays.len(), 2);
+        assert_eq!(a.relays.len(), 2);
+
+        // Passive discovery-only endpoint binds cleanly without publishing.
+        let passive = Config {
+            secret: [57; 32],
+            discovery: DISCOVERY_DNS_PASSIVE | DISCOVERY_MDNS_PASSIVE | DISCOVERY_DHT_PASSIVE,
+            mode: 2,
+            handover: 0,
+            timeout: 5000,
+            window: 0,
+            url: c"https://iroh01.example.com,https://iroh02.example.com".as_ptr(),
+            addr: c"".as_ptr(),
+            relay: c"".as_ptr(),
+        };
+        let p = open(&registry, &passive, None, "passive").unwrap();
+        assert_eq!(p.node.profile.relays.len(), 2);
+        drop(p);
+        drop(b);
+        drop(a);
     }
 }

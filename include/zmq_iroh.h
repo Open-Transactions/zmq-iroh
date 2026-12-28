@@ -8,7 +8,7 @@
 #endif
 
 #define ZMQ_IROH_VERSION_MAJOR 0
-#define ZMQ_IROH_VERSION_MINOR 1
+#define ZMQ_IROH_VERSION_MINOR 2
 #define ZMQ_IROH_VERSION_PATCH 0
 
 #if defined(_WIN32)

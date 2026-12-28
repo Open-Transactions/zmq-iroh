@@ -57,7 +57,7 @@ impl Node {
                 let p = &self.profile;
                 let relay = match p.mode {
                     0 => RelayMode::Disabled,
-                    2 => RelayMode::Custom(p.relay.clone().unwrap().into()),
+                    2 => RelayMode::custom(p.relays.iter().cloned()),
                     _ => RelayMode::Default,
                 };
                 // No stream credit until TLS selects the listening service.
@@ -65,17 +65,23 @@ impl Node {
                     .secret_key(self.secret.clone())
                     .relay_mode(relay)
                     .transport_config(transport(0));
-                if p.discovery & 1 != 0 {
+                if p.discovery & (DISCOVERY_DNS | DISCOVERY_DNS_PASSIVE) != 0 {
+                    if p.discovery & DISCOVERY_DNS != 0 {
+                        b = b.address_lookup(PkarrPublisher::n0_dns());
+                    }
                     b = b
-                        .address_lookup(PkarrPublisher::n0_dns())
                         .address_lookup(PkarrResolver::n0_dns())
                         .address_lookup(DnsAddressLookup::n0_dns());
                 }
-                if p.discovery & 2 != 0 {
-                    b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
+                if p.discovery & (DISCOVERY_MDNS | DISCOVERY_MDNS_PASSIVE) != 0 {
+                    b = b.address_lookup(
+                        iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+                            .advertise(p.discovery & DISCOVERY_MDNS != 0),
+                    );
                 }
-                if p.discovery & 4 != 0 {
-                    b = b.address_lookup(dht::DeferredDht::new(self.secret.clone()));
+                if p.discovery & (DISCOVERY_DHT | DISCOVERY_DHT_PASSIVE) != 0 {
+                    let key = (p.discovery & DISCOVERY_DHT != 0).then(|| self.secret.clone());
+                    b = b.address_lookup(dht::DeferredDht::new(key));
                 }
                 let ep = b.bind().await.map_err(io::Error::other)?;
                 self.tasks.spawn(accept(
@@ -406,8 +412,8 @@ impl Port {
         if let Some(a) = self.direct {
             target = target.with_ip_addr(a)
         }
-        if let Some(r) = self.relay.clone() {
-            target = target.with_relay_url(r)
+        for r in &self.relays {
+            target = target.with_relay_url(r.clone())
         }
         let node = self.node.clone();
         let svc = self.service.clone();
