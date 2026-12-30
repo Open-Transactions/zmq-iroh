@@ -3917,14 +3917,16 @@ dependencies = [
 
 [[package]]
 name = "zmq-iroh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "iroh",
  "iroh-mainline-address-lookup",
  "iroh-mdns-address-lookup",
  "libc",
+ "noq",
  "parking_lot",
+ "rustls",
  "tokio",
  "tokio-util",
  "tracing-subscriber",

@@ -715,4 +715,154 @@ mod tests {
         drop(b);
         drop(a);
     }
+
+    #[test]
+    fn post_quantum_key_exchange_is_required_on_inbound_and_outbound() {
+        let mut ptr = std::ptr::null_mut();
+        assert_eq!(zmi_new(&mut ptr), 0);
+        let registry = unsafe { Box::from_raw(ptr) };
+
+        let server_cfg = Config {
+            secret: [61; 32],
+            discovery: 0,
+            mode: 0,
+            handover: 0,
+            timeout: 5000,
+            window: 0,
+            url: c"".as_ptr(),
+            addr: c"".as_ptr(),
+            relay: c"".as_ptr(),
+        };
+        let server_port = open(&registry, &server_cfg, None, "pq-test").unwrap();
+
+        registry.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let server_ep = server_port.node.endpoint().await.unwrap();
+                let server_udp = server_ep
+                    .bound_sockets()
+                    .into_iter()
+                    .find(SocketAddr::is_ipv4)
+                    .unwrap()
+                    .port();
+                let server_target = iroh::EndpointAddr::new(server_ep.id())
+                    .with_ip_addr(([127, 0, 0, 1], server_udp).into());
+
+                // 1. Default PQ peer negotiates X25519MLKEM768 and is admitted.
+                let pq_peer = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind()
+                    .await
+                    .unwrap();
+                let conn = pq_peer
+                    .connect(server_target.clone(), &server_port.alpn)
+                    .await
+                    .unwrap();
+                let kx = conn
+                    .handshake_data()
+                    .and_then(|hs| hs.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+                    .and_then(|d| d.negotiated_key_exchange_group);
+                assert_eq!(kx, Some(rustls::NamedGroup::X25519MLKEM768));
+                let (mut tx, _rx) = conn.open_bi().await.unwrap();
+                tx.write_all(b"pq-ok").await.unwrap();
+                let admitted = loop {
+                    match server_port.service.queue.take(&server_port.reader) {
+                        Ok(ready) => break ready,
+                        Err(libc::EAGAIN) => tokio::time::sleep(Duration::from_millis(2)).await,
+                        Err(e) => panic!("PQ peer admission failed: {e}"),
+                    }
+                };
+                assert_eq!(admitted.peer, *pq_peer.id().as_bytes());
+                drop(admitted);
+                drop(conn);
+                pq_peer.close().await;
+
+                // Build a classical-only (X25519) peer endpoint.
+                let mut classical_provider = (*iroh::tls::default_provider()).clone();
+                classical_provider
+                    .kx_groups
+                    .retain(|g| g.name() == rustls::NamedGroup::X25519);
+                assert_eq!(classical_provider.kx_groups.len(), 1);
+                let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .crypto_provider(Arc::new(classical_provider))
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .alpns(vec![server_port.alpn.clone()])
+                    .bind()
+                    .await
+                    .unwrap();
+
+                // 2. Inbound: classical client dialing zmq-iroh server is rejected.
+                match classical.connect(server_target, &server_port.alpn).await {
+                    Ok(conn) => {
+                        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                            .await
+                            .expect("server must close classical connection");
+                        match reason {
+                            iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+                                assert_eq!(close.error_code, iroh::endpoint::VarInt::from_u32(1));
+                                assert_eq!(
+                                    close.reason.as_ref(),
+                                    b"post-quantum key exchange required"
+                                );
+                            }
+                            other => panic!("unexpected close reason for classical client: {other:?}"),
+                        }
+                    }
+                    Err(_) => {
+                        // Also acceptable if rejection arrives before client finishes connect().
+                    }
+                }
+                assert_eq!(
+                    server_port.service.queue.take(&server_port.reader).err(),
+                    Some(libc::EAGAIN)
+                );
+
+                // 3. Outbound: zmq-iroh client dialing classical server rejects with EPROTO.
+                let classical_udp = classical
+                    .bound_sockets()
+                    .into_iter()
+                    .find(SocketAddr::is_ipv4)
+                    .unwrap()
+                    .port();
+                let classical_addr =
+                    std::ffi::CString::new(format!("127.0.0.1:{classical_udp}")).unwrap();
+                let accept_task = tokio::spawn({
+                    let ep = classical.clone();
+                    async move {
+                        if let Some(inc) = ep.accept().await {
+                            let _ = inc.await;
+                        }
+                    }
+                });
+                let client_cfg = Config {
+                    secret: [62; 32],
+                    discovery: 0,
+                    mode: 0,
+                    handover: 0,
+                    timeout: 5000,
+                    window: 0,
+                    url: c"".as_ptr(),
+                    addr: classical_addr.as_ptr(),
+                    relay: c"".as_ptr(),
+                };
+                let client_port =
+                    open(&registry, &client_cfg, Some(*classical.id().as_bytes()), "pq-test")
+                        .unwrap();
+                client_port.dial().unwrap();
+                let err = loop {
+                    match client_port.service.queue.take(&client_port.reader) {
+                        Ok(_) => panic!("zmq-iroh client must not accept classical server"),
+                        Err(libc::EAGAIN) => tokio::time::sleep(Duration::from_millis(2)).await,
+                        Err(e) => break e,
+                    }
+                };
+                assert_eq!(err, libc::EPROTO);
+                let _ = accept_task.await;
+                drop(client_port);
+                classical.close().await;
+            })
+            .await
+            .unwrap();
+        });
+        drop(server_port);
+    }
 }

@@ -3,7 +3,10 @@ use super::*;
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
-    endpoint::{ConnectOptions, Connection, QuicTransportConfig, VarInt, presets},
+    endpoint::{
+        AfterHandshakeOutcome, ConnectOptions, Connection, EndpointHooks, QuicTransportConfig,
+        VarInt, presets,
+    },
 };
 use platform::Stream;
 use tokio::{
@@ -26,6 +29,33 @@ pub(super) struct Node {
     cancel: CancellationToken,
     tasks: TaskTracker,
     bridges: TaskTracker,
+}
+
+const PQ_REQUIRED_ERROR_CODE: VarInt = VarInt::from_u32(1);
+const PQ_REQUIRED_REASON: &[u8] = b"post-quantum key exchange required";
+
+#[derive(Debug)]
+struct RequirePostQuantum;
+
+impl EndpointHooks for RequirePostQuantum {
+    fn after_handshake<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> impl std::future::Future<Output = AfterHandshakeOutcome> + Send + 'a {
+        let is_pq = conn
+            .handshake_data()
+            .and_then(|hs| hs.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+            .and_then(|d| d.negotiated_key_exchange_group)
+            == Some(rustls::NamedGroup::X25519MLKEM768);
+        std::future::ready(if is_pq {
+            AfterHandshakeOutcome::accept()
+        } else {
+            AfterHandshakeOutcome::Reject {
+                error_code: PQ_REQUIRED_ERROR_CODE,
+                reason: PQ_REQUIRED_REASON.to_vec(),
+            }
+        })
+    }
 }
 
 fn transport(window: u64) -> QuicTransportConfig {
@@ -64,7 +94,8 @@ impl Node {
                 let mut b = Endpoint::builder(presets::Minimal)
                     .secret_key(self.secret.clone())
                     .relay_mode(relay)
-                    .transport_config(transport(0));
+                    .transport_config(transport(0))
+                    .hooks(RequirePostQuantum);
                 if p.discovery & (DISCOVERY_DNS | DISCOVERY_DNS_PASSIVE) != 0 {
                     if p.discovery & DISCOVERY_DNS != 0 {
                         b = b.address_lookup(PkarrPublisher::n0_dns());
@@ -452,7 +483,8 @@ fn connect_error(e: iroh::endpoint::ConnectError) -> i32 {
     };
     let err = match e {
         ConnectError::Connecting {
-            source: ConnectingError::HandshakeFailure { .. },
+            source:
+                ConnectingError::HandshakeFailure { .. } | ConnectingError::LocallyRejected { .. },
             ..
         } => return libc::EPROTO,
         ConnectError::Connecting {

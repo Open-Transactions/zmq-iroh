@@ -1,6 +1,6 @@
 [package]
 name = "zmq-iroh"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MPL-2.0 AND ISC"
 publish = false
@@ -10,6 +10,8 @@ crate-type = ["staticlib"]
 
 [dependencies]
 iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs", "portmapper"] }
+noq = { version = "1.7", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false }
 iroh-mdns-address-lookup = "0.6.1"
 iroh-mainline-address-lookup = "0.6.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
